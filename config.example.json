@@ -1,0 +1,1 @@
+{"targets":[{"address":"http://localhost:11434/api/tags","kind":"http","name":"ollama"},{"address":"https://api.moonshot.ai/v1/models","kind":"http","name":"kimi-api"},{"address":"tmux ls","kind":"command","name":"tmux-swarm"},{"address":"127.0.0.1:11434","kind":"tcp","name":"ollama-tcp"}]}

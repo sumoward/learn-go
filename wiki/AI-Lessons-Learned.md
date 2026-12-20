@@ -17,7 +17,7 @@ What the AI got wrong, and what Go taught:
 3. **`context.Context` is the timeout story, end to end.** One deadline
    bounds the HTTP request (`NewRequestWithContext`), the TCP dial
    (`Dialer.DialContext`) and the external command
-   (`exec.CommandContext`, which kills the process). The test with a
+   (`exec.CommandContext`, which kills the direct process). The test with a
    10-second hanging endpoint returns in ~150ms because of it. In most
    languages each of those is a different timeout API; in Go it is one
    value threaded through.
@@ -42,14 +42,28 @@ What the AI got wrong, and what Go taught:
    a config typo (`adress`) into a loud error instead of a silently
    unchecked target — strictness is opt-in, so opt in.
 8. **Command checks split on whitespace — deliberately.** `tmux ls` is
-   split with `strings.Fields` and run without a shell: no quoting, no
-   pipes, no injection surface. The limitation is documented rather than
-   hidden; if a check needs a shell, it should say so explicitly.
+   split with `strings.Fields` and run without a shell: no quoting or
+   pipes are interpreted by swarmhealth. That isn't a sandbox: the
+   config chooses what runs with your permissions.
 9. **`html/template` vs `text/template` is a security choice.** The status
    page interpolates target names and addresses from a config file;
    `html/template`'s contextual auto-escaping means a hostile name cannot
    inject markup. Same API, very different safety — pick the right one.
-10. **The binary is 14 MB and that is fine.** A static, dependency-free
+10. **The binary is 14 MB and that is fine.** A standard-library-only
     binary with the runtime inside, cross-compilable with two environment
     variables. For a tool that must run on the Legion (Windows), in WSL
     and on Omarchy, deployment boringness beats size.
+
+## Lessons from the review
+
+- **Prove the behavior at the boundary.** The original hung-endpoint
+  test covered waiting for headers. A second test flushes headers but
+  leaves the body open: it checks that a status-only probe doesn't wait
+  for a body it won't use.
+- **Read what the timeout API actually promises.** `CommandContext`
+  kills the direct process, but an inherited output pipe can still hold
+  up `Wait`. A regression test exercises that case; `WaitDelay` bounds
+  the wait, and a capped writer bounds captured output independently.
+- **A workflow file is not a CI run.** The original YAML lived under
+  `docs/`. Put it under `.github/workflows/` and verify that GitHub
+  actually runs it on the PR.

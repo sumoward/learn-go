@@ -3,7 +3,7 @@
 I use this repository as my learning and showcase space for Go. The sample
 app is **swarmhealth**: a tiny health-check service for my local AI-agent
 swarm — it polls Ollama, the Kimi API and the tmux server holding the agent
-panes, concurrently, with per-check timeouts, and serves a status page plus
+panes concurrently under a shared deadline, and serves a status page plus
 a JSON API. Standard library only: no third-party dependencies at all.
 
 This is Day 2 of my one-learn-repo-a-day series (Day 1 was
@@ -12,27 +12,25 @@ This is Day 2 of my one-learn-repo-a-day series (Day 1 was
 ## Why Go for this
 
 Health-checking is Go's home turf: goroutines make "check everything at
-once, each with its own deadline" a few lines, `net/http` covers both the
-probing client and the status-page server, and the result is a single
-static binary I can drop on the Legion laptop or the Omarchy box with no
-runtime to install.
+once, with one deadline" a few lines. `net/http` covers both the probing
+client and the status-page server, and the result is a single executable
+with no separate Go runtime to install.
 
 ## Run it
 
-Requires Go 1.23+.
+Requires Go 1.23 or newer. Use a current, supported Go toolchain for regular
+use; CI also checks compatibility with the minimum version.
 
 ```sh
-# Status page + JSON API on http://localhost:8080
+# Status page + JSON API on http://127.0.0.1:8080
 go run ./cmd/swarmhealth
 
-# One round of checks, print a table, exit 0 (all up) / 1 (degraded) / 2 (down)
-go run ./cmd/swarmhealth -once
-
 # Your own targets, different port and deadline
-go run ./cmd/swarmhealth -config config.example.json -addr :9090 -timeout 3s
+go run ./cmd/swarmhealth -config config.example.json -addr 127.0.0.1:9090 -timeout 3s
 
-# Single binary
+# Use the built binary for the exact exit code; go run wraps non-zero exits
 go build -o swarmhealth ./cmd/swarmhealth
+./swarmhealth -once
 ```
 
 Endpoints:
@@ -40,6 +38,12 @@ Endpoints:
 - `GET /` — human status page (refresh to re-check)
 - `GET /api/status` — the same results as JSON
 - `GET /healthz` — liveness of swarmhealth itself (does not check targets)
+
+The status endpoints run a fresh check on each request and return HTTP 200
+even when a target is down. For scripting, the binary exits 0 when all
+targets are up, 1 for a degraded target (or a CLI error), and 2 if any
+target is down. `-timeout` must be positive and defaults to 5 seconds;
+all probes in a round share that deadline.
 
 ## Terminal demo
 
@@ -76,41 +80,60 @@ Targets are JSON (`config.example.json`); three probe kinds:
 ]}
 ```
 
-With no `-config`, the first three are the built-in defaults. Unknown JSON
-keys are rejected, so a typo fails loudly instead of silently checking
-nothing.
+With no `-config`, the first three are the built-in defaults. The file must
+contain exactly one JSON object with at least one target. Unknown fields
+and duplicate target names are rejected.
+
+- **HTTP:** an absolute HTTP(S) URL without embedded credentials. The
+  probe uses GET, follows redirects per `http.Client`, and checks the
+  final status without reading the response body. A 2xx/3xx is healthy,
+  other HTTP responses are degraded, and request failures are down.
+- **TCP:** `host:port` (bracket IPv6 hosts). It checks that a TCP
+  connection opens, not that an application protocol works.
+- **Command:** an executable followed by whitespace-separated arguments;
+  Go does not interpret quotes, pipes or glob patterns. Exit zero is
+  healthy, command errors (including a missing binary) are degraded,
+  and a canceled or timed-out command check is down. Diagnostics capture
+  at most 4 KiB of combined output and show at most the first 120 characters
+  of the first line (plus a truncation marker). Cancellation kills the
+  direct process, not an entire process tree; only use short-lived probes.
+
+Any otherwise healthy probe taking more than two seconds is degraded.
+
+### Trust boundary
+
+Only load config files you control: command targets execute with your
+permissions, and network targets can reach services accessible to your
+machine. The server defaults to IPv4 loopback. It has no authentication
+and publishes target addresses and diagnostic output on both status
+endpoints, so don't expose it to untrusted clients or put secrets in URLs,
+command arguments, or command output.
 
 ## Tests
 
 ```sh
-go test ./...          # table-driven tests, httptest servers, no network
-go test ./... -race    # race detector clean
+test -z "$(gofmt -l .)"
 go vet ./...
+go build ./...
+go test -race -count=1 ./...
 ```
 
-The tests cover HTTP up/degraded/down/rate-limited/slow, context-deadline
-cutoff of a hung endpoint, TCP and command probes, config validation,
-exit-code mapping, the HTTP handlers, and a timing test proving the checks
-really do run concurrently (3×300 ms targets finish in ~300 ms, not 900).
-
-CI is staged at [`docs/github-actions-ci.yml`](docs/github-actions-ci.yml)
-(move it to `.github/workflows/ci.yml` to enable — the automation that
-pushed this could not write workflow files).
+These are the checks in [CI](.github/workflows/ci.yml), on Ubuntu with
+the minimum and current stable Go versions. Tests use loopback listeners
+and local Unix commands, not Ollama, Kimi or tmux.
 
 ## Layout
 
 - `cmd/swarmhealth/` — flags, `-once` table, server startup
 - `internal/health/` — targets, config, concurrent checker, status server
-- `wiki/` — seed pages for the GitHub wiki (Home, Ideas, AI-Lessons-Learned,
-  Build-Log)
+- `wiki/` — Go walkthrough, setup, project map, and notes from building with AI
 
 ## Documentation
 
-- Wiki: https://github.com/sumoward/learn-go/wiki
-- AI lessons learned: https://github.com/sumoward/learn-go/wiki/AI-Lessons-Learned
-
-Seed pages for the wiki are kept in [`wiki/`](wiki/) in this repository
-until they are published to the GitHub wiki.
+Start with [Learning Notes](wiki/Learning-Notes.md), ten short exercises
+for developers coming from JavaScript, Java, Python or Ruby. See also
+[Setup and Build](wiki/Setup-and-Build.md), [Topics and Structure](wiki/Topics-and-Structure.md)
+and [AI Lessons Learned](wiki/AI-Lessons-Learned.md).
 
 ## Contributing
 

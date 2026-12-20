@@ -62,8 +62,8 @@ func (t Target) Validate() error {
 			return fmt.Errorf("target %q: URL credentials are not supported", t.Name)
 		}
 	case KindTCP:
-		host, port, err := net.SplitHostPort(t.Address)
-		if err != nil || host == "" || port == "" {
+		_, port, err := net.SplitHostPort(t.Address)
+		if err != nil || port == "" {
 			return fmt.Errorf("target %q needs a TCP host:port", t.Name)
 		}
 	case KindCommand:

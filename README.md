@@ -88,7 +88,8 @@ and duplicate target names are rejected.
   probe uses GET, follows redirects per `http.Client`, and checks the
   final status without reading the response body. A 2xx/3xx is healthy,
   other HTTP responses are degraded, and request failures are down.
-- **TCP:** `host:port` (bracket IPv6 hosts). It checks that a TCP
+- **TCP:** `host:port` (bracket IPv6 hosts, or use `:port` for the
+  local system). It checks that a TCP
   connection opens, not that an application protocol works.
 - **Command:** an executable followed by whitespace-separated arguments;
   Go does not interpret quotes, pipes or glob patterns. Exit zero is

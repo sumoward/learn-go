@@ -239,6 +239,7 @@ func TestParseConfig(t *testing.T) {
 	}{
 		{"valid", `{"targets":[{"name":"ollama","kind":"http","address":"http://localhost:11434/api/tags"}]}`, ""},
 		{"valid IPv6 TCP and trailing whitespace", "{\"targets\":[{\"name\":\"local\",\"kind\":\"tcp\",\"address\":\"[::1]:8080\"}]}\n ", ""},
+		{"valid TCP local port", `{"targets":[{"name":"local","kind":"tcp","address":":11434"}]}`, ""},
 		{"second document", `{"targets":[{"name":"a","kind":"command","address":"tmux ls"}]} {}`, "single JSON document"},
 		{"trailing junk", `{"targets":[{"name":"a","kind":"command","address":"tmux ls"}]} junk`, "after first document"},
 		{"relative URL", `{"targets":[{"name":"a","kind":"http","address":"/healthz"}]}`, "absolute HTTP or HTTPS URL"},

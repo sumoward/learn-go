@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// Server serves the status page and JSON API. It satisfies
-// http.Handler, so tests drive it with httptest and no real socket.
+// Server configures the status page and JSON API. Its Handler
+// can be tested with httptest without opening a server socket.
 type Server struct {
 	Targets []Target
 	Checker Checker
@@ -62,6 +62,7 @@ func (s Server) Handler() http.Handler {
 func (s Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	rep := s.runChecks(r.Context())
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	// 200 even when targets are down: the API worked, the swarm is
 	// the problem. The summary carries the bad news.
 	enc := json.NewEncoder(w)
@@ -72,6 +73,7 @@ func (s Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 func (s Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	rep := s.runChecks(r.Context())
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	// html/template escapes every interpolated value, so a hostile or
 	// merely odd target name/address cannot inject markup.
 	if err := pageTemplate.Execute(w, rep); err != nil {

@@ -26,3 +26,10 @@
   and any master→main rename are not exposed by the connector and remain
   pending a browser session.
 - Next: Day 3, learn-typescript — Omarchy plugin data validator.
+
+## Review
+
+- Moved CI into `.github/workflows/` with format, vet, build, and race
+  checks on Ubuntu.
+- Tightened local defaults and probe boundaries, added regression tests,
+  and expanded the wiki into a guided Go walkthrough.

@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // statusServer returns a test server that always replies with code,
@@ -92,6 +95,23 @@ func TestCheckHTTPHonoursContextDeadline(t *testing.T) {
 	}
 }
 
+func TestCheckHTTPDoesNotWaitForBody(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	got := Checker{}.Check(ctx, Target{Kind: KindHTTP, Address: srv.URL})
+	if got.Status != StatusUp || ctx.Err() != nil {
+		t.Fatalf("status = %s (%s), context = %v; want up without waiting for the body", got.Status, got.Detail, ctx.Err())
+	}
+}
+
 func TestCheckCommand(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -134,6 +154,51 @@ func TestCheckTCP(t *testing.T) {
 	}
 }
 
+func TestCheckCommandDeadline(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	got := Checker{}.Check(ctx, Target{Kind: KindCommand, Address: "sleep 10"})
+	if got.Status != StatusDown || got.Detail != context.DeadlineExceeded.Error() {
+		t.Errorf("status = %s (%s), want down with deadline exceeded", got.Status, got.Detail)
+	}
+}
+
+func TestCheckCommandBoundsPipeWait(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "probe.sh")
+	if err := os.WriteFile(path, []byte("sleep 3 &\nprintf 'started\\n'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Run without a context deadline: WaitDelay must still release the pipes.
+	start := time.Now()
+	got := Checker{}.Check(context.Background(), Target{Kind: KindCommand, Address: "sh " + path})
+	if got.Status != StatusDegraded || !strings.Contains(got.Detail, "started") {
+		t.Errorf("status = %s (%s), want degraded with captured output", got.Status, got.Detail)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("check waited %s for an inherited pipe", elapsed)
+	}
+}
+
+func TestCommandOutputLimit(t *testing.T) {
+	t.Parallel()
+	var out commandOutput
+	input := strings.Repeat("界", 4096)
+	for range 2 {
+		if n, err := out.Write([]byte(input)); err != nil || n != len(input) {
+			t.Fatalf("Write = %d, %v; want %d, nil", n, err, len(input))
+		}
+	}
+	if got := out.buf.String(); got != input[:4096] {
+		t.Fatalf("captured %d bytes, want the first 4096", len(got))
+	}
+	want := strings.Repeat("界", 120) + "…"
+	if got := firstLine(out.buf.String()); got != want || !utf8.ValidString(got) {
+		t.Errorf("firstLine = %q, want %q", got, want)
+	}
+}
+
 // CheckAll must run targets concurrently: three 300ms endpoints should
 // finish in roughly 300ms total, not 900ms, and come back name-sorted.
 func TestCheckAllIsConcurrentAndSorted(t *testing.T) {
@@ -173,6 +238,21 @@ func TestParseConfig(t *testing.T) {
 		wantErr string
 	}{
 		{"valid", `{"targets":[{"name":"ollama","kind":"http","address":"http://localhost:11434/api/tags"}]}`, ""},
+		{"valid IPv6 TCP and trailing whitespace", "{\"targets\":[{\"name\":\"local\",\"kind\":\"tcp\",\"address\":\"[::1]:8080\"}]}\n ", ""},
+		{"valid TCP local port", `{"targets":[{"name":"local","kind":"tcp","address":":11434"}]}`, ""},
+		{"valid HTTP maximum port", `{"targets":[{"name":"local","kind":"http","address":"http://[::1]:65535"}]}`, ""},
+		{"valid TCP maximum port", `{"targets":[{"name":"local","kind":"tcp","address":":65535"}]}`, ""},
+		{"valid TCP service name", `{"targets":[{"name":"local","kind":"tcp","address":"localhost:http"}]}`, ""},
+		{"HTTP port too high", `{"targets":[{"name":"a","kind":"http","address":"http://localhost:65536"}]}`, "HTTP port in 1-65535"},
+		{"HTTP port zero", `{"targets":[{"name":"a","kind":"http","address":"http://localhost:0"}]}`, "HTTP port in 1-65535"},
+		{"TCP port too high", `{"targets":[{"name":"a","kind":"tcp","address":"localhost:65536"}]}`, "TCP port in 1-65535"},
+		{"TCP port zero", `{"targets":[{"name":"a","kind":"tcp","address":"localhost:0"}]}`, "TCP port in 1-65535"},
+		{"TCP port negative", `{"targets":[{"name":"a","kind":"tcp","address":"localhost:-1"}]}`, "TCP port in 1-65535"},
+		{"second document", `{"targets":[{"name":"a","kind":"command","address":"tmux ls"}]} {}`, "single JSON document"},
+		{"trailing junk", `{"targets":[{"name":"a","kind":"command","address":"tmux ls"}]} junk`, "after first document"},
+		{"relative URL", `{"targets":[{"name":"a","kind":"http","address":"/healthz"}]}`, "absolute HTTP or HTTPS URL"},
+		{"URL credentials", `{"targets":[{"name":"a","kind":"http","address":"https://user@example.com"}]}`, "URL credentials"},
+		{"missing TCP port", `{"targets":[{"name":"a","kind":"tcp","address":"localhost"}]}`, "TCP host:port"},
 		{"no targets", `{"targets":[]}`, "no targets"},
 		{"unknown kind", `{"targets":[{"name":"x","kind":"snmp","address":"host"}]}`, "unknown kind"},
 		{"missing name", `{"targets":[{"kind":"tcp","address":"127.0.0.1:22"}]}`, "no name"},
@@ -249,6 +329,9 @@ func TestServerHandlers(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status code = %d, want 200", rec.Code)
 		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
 		var rep report
 		if err := json.NewDecoder(rec.Body).Decode(&rep); err != nil {
 			t.Fatalf("decoding JSON: %v", err)
@@ -264,6 +347,9 @@ func TestServerHandlers(t *testing.T) {
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status code = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
 		}
 		body := rec.Body.String()
 		for _, want := range []string{"Pi swarm health", "ollama", "up"} {

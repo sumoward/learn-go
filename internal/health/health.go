@@ -8,14 +8,18 @@
 package health
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +39,7 @@ const (
 type Target struct {
 	Name string `json:"name"`
 	Kind Kind   `json:"kind"`
-	// URL for KindHTTP, host:port for KindTCP, shell words for
+	// URL for KindHTTP, host:port for KindTCP, executable and arguments for
 	// KindCommand (split on whitespace; no shell quoting — deliberate,
 	// see the wiki lessons page).
 	Address string `json:"address"`
@@ -44,17 +48,38 @@ type Target struct {
 // Validate reports whether the target is well formed.
 func (t Target) Validate() error {
 	if strings.TrimSpace(t.Name) == "" {
-		return fmt.Errorf("target with address %q has no name", t.Address)
+		return errors.New("target has no name")
 	}
 	if strings.TrimSpace(t.Address) == "" {
 		return fmt.Errorf("target %q has no address", t.Name)
 	}
 	switch t.Kind {
-	case KindHTTP, KindTCP, KindCommand:
-		return nil
+	case KindHTTP:
+		u, err := url.Parse(t.Address)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("target %q needs an absolute HTTP or HTTPS URL", t.Name)
+		}
+		if u.User != nil {
+			return fmt.Errorf("target %q: URL credentials are not supported", t.Name)
+		}
+		if port := u.Port(); port != "" {
+			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+				return fmt.Errorf("target %q needs an HTTP port in 1-65535", t.Name)
+			}
+		}
+	case KindTCP:
+		_, port, err := net.SplitHostPort(t.Address)
+		if err != nil || port == "" {
+			return fmt.Errorf("target %q needs a TCP host:port", t.Name)
+		}
+		if n, err := net.LookupPort("tcp", port); err != nil || n == 0 {
+			return fmt.Errorf("target %q needs a TCP port in 1-65535 or a known TCP service name", t.Name)
+		}
+	case KindCommand:
 	default:
 		return fmt.Errorf("target %q has unknown kind %q (want http, tcp or command)", t.Name, t.Kind)
 	}
+	return nil
 }
 
 // Config is the JSON file shape: {"targets": [ ... ]}.
@@ -70,8 +95,14 @@ func ParseConfig(r io.Reader) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("parsing config: %w", err)
 	}
+	if err := dec.Decode(new(json.RawMessage)); err != io.EOF {
+		if err == nil {
+			return Config{}, errors.New("parsing config: expected a single JSON document")
+		}
+		return Config{}, fmt.Errorf("parsing config after first document: %w", err)
+	}
 	if len(cfg.Targets) == 0 {
-		return Config{}, fmt.Errorf("config has no targets")
+		return Config{}, errors.New("config has no targets")
 	}
 	seen := make(map[string]bool, len(cfg.Targets))
 	for _, t := range cfg.Targets {
@@ -112,7 +143,7 @@ func (r Result) LatencyMS() int64 { return r.Latency.Milliseconds() }
 // tests can inject a client and a "slow" threshold.
 type Checker struct {
 	Client *http.Client
-	// SlowAfter marks an otherwise-up HTTP/TCP answer as degraded.
+	// SlowAfter marks an otherwise-up result as degraded.
 	// Zero means the default of 2 seconds.
 	SlowAfter time.Duration
 }
@@ -156,8 +187,8 @@ func (c Checker) Check(ctx context.Context, t Target) Result {
 	return res
 }
 
-func (c Checker) checkHTTP(ctx context.Context, url string) (Status, string) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func (c Checker) checkHTTP(ctx context.Context, address string) (Status, string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
 		return StatusDown, err.Error()
 	}
@@ -167,9 +198,6 @@ func (c Checker) checkHTTP(ctx context.Context, url string) (Status, string) {
 		return StatusDown, trimErr(err)
 	}
 	defer resp.Body.Close()
-	// Drain a little so the connection can be reused; the body itself
-	// (Ollama's model list, say) is not our business here.
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 
 	detail := fmt.Sprintf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
 	switch {
@@ -199,10 +227,16 @@ func checkCommand(ctx context.Context, command string) (Status, string) {
 	if len(words) == 0 {
 		return StatusDown, "empty command"
 	}
-	// CommandContext kills the process when ctx expires — a hung
-	// `tmux ls` cannot wedge the whole status page.
-	out, err := exec.CommandContext(ctx, words[0], words[1:]...).CombinedOutput()
-	first := firstLine(string(out))
+	cmd := exec.CommandContext(ctx, words[0], words[1:]...)
+	// A child process may keep output pipes open after cmd exits.
+	cmd.WaitDelay = 100 * time.Millisecond
+	var out commandOutput
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	if err != nil && ctx.Err() != nil {
+		return StatusDown, ctx.Err().Error()
+	}
+	first := firstLine(out.buf.String())
 	if err != nil {
 		if first != "" {
 			return StatusDegraded, fmt.Sprintf("%v: %s", err, first)
@@ -213,6 +247,18 @@ func checkCommand(ctx context.Context, command string) (Status, string) {
 		return StatusUp, first
 	}
 	return StatusUp, "exit 0"
+}
+
+type commandOutput struct {
+	buf bytes.Buffer
+}
+
+func (o *commandOutput) Write(p []byte) (int, error) {
+	const limit = 4096
+	n := len(p)
+	// Discard the rest without interrupting the command.
+	_, _ = o.buf.Write(p[:min(n, limit-o.buf.Len())])
+	return n, nil
 }
 
 // CheckAll probes every target concurrently — one goroutine each —
@@ -236,7 +282,7 @@ func (c Checker) CheckAll(ctx context.Context, targets []Target) []Result {
 	for r := range results {
 		out = append(out, r)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	slices.SortFunc(out, func(a, b Result) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }
 
@@ -291,8 +337,13 @@ func firstLine(s string) string {
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		s = s[:i]
 	}
-	if len(s) > 120 {
-		s = s[:120] + "…"
+	const limit = 120
+	n := 0
+	for i := range s {
+		if n == limit {
+			return s[:i] + "…"
+		}
+		n++
 	}
 	return s
 }

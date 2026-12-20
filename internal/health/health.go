@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,10 +62,18 @@ func (t Target) Validate() error {
 		if u.User != nil {
 			return fmt.Errorf("target %q: URL credentials are not supported", t.Name)
 		}
+		if port := u.Port(); port != "" {
+			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+				return fmt.Errorf("target %q needs an HTTP port in 1-65535", t.Name)
+			}
+		}
 	case KindTCP:
 		_, port, err := net.SplitHostPort(t.Address)
 		if err != nil || port == "" {
 			return fmt.Errorf("target %q needs a TCP host:port", t.Name)
+		}
+		if n, err := net.LookupPort("tcp", port); err != nil || n == 0 {
+			return fmt.Errorf("target %q needs a TCP port in 1-65535 or a known TCP service name", t.Name)
 		}
 	case KindCommand:
 	default:

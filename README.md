@@ -84,13 +84,15 @@ With no `-config`, the first three are the built-in defaults. The file must
 contain exactly one JSON object with at least one target. Unknown fields
 and duplicate target names are rejected.
 
-- **HTTP:** an absolute HTTP(S) URL without embedded credentials. The
+- **HTTP:** an absolute HTTP(S) URL without embedded credentials. If a
+  numeric port is specified, it must be in the range 1–65535. The
   probe uses GET, follows redirects per `http.Client`, and checks the
   final status without reading the response body. A 2xx/3xx is healthy,
   other HTTP responses are degraded, and request failures are down.
 - **TCP:** `host:port` (bracket IPv6 hosts, or use `:port` for the
-  local system). It checks that a TCP
-  connection opens, not that an application protocol works.
+  local system). Use a port from 1–65535 or a known TCP service name
+  (for example, `http`). The probe checks that a connection opens,
+  not that an application protocol works.
 - **Command:** an executable followed by whitespace-separated arguments;
   Go does not interpret quotes, pipes or glob patterns. Exit zero is
   healthy, command errors (including a missing binary) are degraded,
